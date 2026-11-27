@@ -1,0 +1,175 @@
+name: wg-hub-spoke
+
+# Containerlab does not run exec lines through a shell, so anything that needs
+# redirects, loops or $(...) is wrapped in sh -c '...'.
+#
+# Peer setup waits for the other side's .pub file in the BACKGROUND. A blocking
+# wait can deadlock the deploy, because exec runs inside Containerlab's node
+# workers and the default worker count equals the host's CPU count.
+
+topology:
+  nodes:
+    isp:
+      kind: linux
+      image: alpine:latest
+      exec:
+        - apk add --no-cache tcpdump iproute2
+        - ip addr add 192.0.2.1/24 dev eth1
+        - ip addr add 198.51.100.1/24 dev eth2
+        - ip addr add 203.0.113.1/24 dev eth3
+        - sysctl -w net.ipv4.ip_forward=1
+
+    hq-gw:
+      kind: linux
+      image: alpine:latest
+      binds:
+        - ./keys:/tmp/keys
+      exec:
+        - apk add --no-cache wireguard-tools tcpdump iproute2
+        # LAN, WAN and forwarding. eth0 (management) already owns a default
+        # route, so use "replace" rather than "add".
+        - ip addr add 10.10.0.1/24 dev eth1
+        - ip addr add 192.0.2.2/24 dev eth2
+        - ip route replace default via 192.0.2.1 dev eth2
+        - sysctl -w net.ipv4.ip_forward=1
+        # Keep an existing private key; always re-derive the public key from it.
+        - |
+          sh -c '
+          umask 077
+          cd /tmp/keys || exit 1
+          [ -s hq-gw.key ] || wg genkey > hq-gw.key
+          wg pubkey < hq-gw.key > hq-gw.pub.tmp && chmod 644 hq-gw.pub.tmp && mv hq-gw.pub.tmp hq-gw.pub
+          '
+        # One wg0 interface for all spokes
+        - ip link add wg0 type wireguard
+        - ip addr add 172.31.0.1/24 dev wg0
+        - wg set wg0 listen-port 51820 private-key /tmp/keys/hq-gw.key
+        - ip link set wg0 up
+        - ip route add 10.20.0.0/24 dev wg0
+        - ip route add 10.30.0.0/24 dev wg0
+        # Branch-to-branch traffic enters and leaves on wg0. Do not send ICMP
+        # redirects for it: they are useless here and share a rate limit with
+        # the traceroute replies, which can show up as "*" in Test 4.
+        - sysctl -w net.ipv4.conf.all.send_redirects=0
+        - sysctl -w net.ipv4.conf.wg0.send_redirects=0
+        # Peer: branch-east
+        - |
+          sh -c '
+          (
+            while [ ! -s /tmp/keys/branch-east.pub ]; do sleep 1; done
+            wg set wg0 peer "$(cat /tmp/keys/branch-east.pub)" allowed-ips 172.31.0.2/32,10.20.0.0/24
+          ) >/tmp/peer-branch-east.log 2>&1 &
+          '
+        # Peer: branch-west
+        - |
+          sh -c '
+          (
+            while [ ! -s /tmp/keys/branch-west.pub ]; do sleep 1; done
+            wg set wg0 peer "$(cat /tmp/keys/branch-west.pub)" allowed-ips 172.31.0.3/32,10.30.0.0/24
+          ) >/tmp/peer-branch-west.log 2>&1 &
+          '
+
+    branch-east:
+      kind: linux
+      image: alpine:latest
+      binds:
+        - ./keys:/tmp/keys
+      exec:
+        - apk add --no-cache wireguard-tools tcpdump iproute2
+        - ip addr add 10.20.0.1/24 dev eth1
+        - ip addr add 198.51.100.2/24 dev eth2
+        - ip route replace default via 198.51.100.1 dev eth2
+        - sysctl -w net.ipv4.ip_forward=1
+        - |
+          sh -c '
+          umask 077
+          cd /tmp/keys || exit 1
+          [ -s branch-east.key ] || wg genkey > branch-east.key
+          wg pubkey < branch-east.key > branch-east.pub.tmp && chmod 644 branch-east.pub.tmp && mv branch-east.pub.tmp branch-east.pub
+          '
+        - ip link add wg0 type wireguard
+        - ip addr add 172.31.0.2/24 dev wg0
+        - wg set wg0 listen-port 51820 private-key /tmp/keys/branch-east.key
+        - ip link set wg0 up
+        - ip route add 10.10.0.0/24 dev wg0
+        - ip route add 10.30.0.0/24 dev wg0
+        - |
+          sh -c '
+          (
+            while [ ! -s /tmp/keys/hq-gw.pub ]; do sleep 1; done
+            wg set wg0 peer "$(cat /tmp/keys/hq-gw.pub)" endpoint 192.0.2.2:51820 allowed-ips 172.31.0.0/24,10.10.0.0/24,10.30.0.0/24 persistent-keepalive 25
+          ) >/tmp/peer-hq-gw.log 2>&1 &
+          '
+
+    branch-west:
+      kind: linux
+      image: alpine:latest
+      binds:
+        - ./keys:/tmp/keys
+      exec:
+        - apk add --no-cache wireguard-tools tcpdump iproute2
+        - ip addr add 10.30.0.1/24 dev eth1
+        - ip addr add 203.0.113.2/24 dev eth2
+        - ip route replace default via 203.0.113.1 dev eth2
+        - sysctl -w net.ipv4.ip_forward=1
+        # Test 5: stop Linux reverse-path filtering from dropping the spoofed
+        # packet here, so that hq-gw's AllowedIPs check is what rejects it.
+        - sysctl -w net.ipv4.conf.all.rp_filter=0
+        - sysctl -w net.ipv4.conf.eth1.rp_filter=0
+        - |
+          sh -c '
+          umask 077
+          cd /tmp/keys || exit 1
+          [ -s branch-west.key ] || wg genkey > branch-west.key
+          wg pubkey < branch-west.key > branch-west.pub.tmp && chmod 644 branch-west.pub.tmp && mv branch-west.pub.tmp branch-west.pub
+          '
+        - ip link add wg0 type wireguard
+        - ip addr add 172.31.0.3/24 dev wg0
+        - wg set wg0 listen-port 51820 private-key /tmp/keys/branch-west.key
+        - ip link set wg0 up
+        - ip route add 10.10.0.0/24 dev wg0
+        - ip route add 10.20.0.0/24 dev wg0
+        - |
+          sh -c '
+          (
+            while [ ! -s /tmp/keys/hq-gw.pub ]; do sleep 1; done
+            wg set wg0 peer "$(cat /tmp/keys/hq-gw.pub)" endpoint 192.0.2.2:51820 allowed-ips 172.31.0.0/24,10.10.0.0/24,10.20.0.0/24 persistent-keepalive 25
+          ) >/tmp/peer-hq-gw.log 2>&1 &
+          '
+
+    hq-server:
+      kind: linux
+      image: alpine:latest
+      exec:
+        - apk add --no-cache curl python3 tcpdump iproute2
+        - ip addr add 10.10.0.100/24 dev eth1
+        - ip route replace default via 10.10.0.1 dev eth1
+        - |
+          sh -c '
+          echo "{\"hub\":\"hq-server\",\"vpn\":\"operational\"}" > /tmp/status.json
+          nohup python3 -m http.server 8080 --bind 0.0.0.0 -d /tmp >/tmp/http.log 2>&1 &
+          '
+
+    host-east:
+      kind: linux
+      image: alpine:latest
+      exec:
+        - apk add --no-cache curl tcpdump iproute2
+        - ip addr add 10.20.0.10/24 dev eth1
+        - ip route replace default via 10.20.0.1 dev eth1
+
+    host-west:
+      kind: linux
+      image: alpine:latest
+      exec:
+        - apk add --no-cache curl tcpdump iproute2
+        - ip addr add 10.30.0.10/24 dev eth1
+        - ip route replace default via 10.30.0.1 dev eth1
+
+  links:
+    - endpoints: ["hq-server:eth1", "hq-gw:eth1"]
+    - endpoints: ["hq-gw:eth2", "isp:eth1"]
+    - endpoints: ["isp:eth2", "branch-east:eth2"]
+    - endpoints: ["isp:eth3", "branch-west:eth2"]
+    - endpoints: ["branch-east:eth1", "host-east:eth1"]
+    - endpoints: ["branch-west:eth1", "host-west:eth1"]
