@@ -146,18 +146,85 @@ docker exec clab-wg-hub-spoke-host-west ip addr del 10.99.0.10/24 dev eth1
 
 ## Testing log
 
-Paste the output from your own deployment below.
+Deployed with Containerlab in GitHub Codespaces on 2026-11-27.
 
-| Test | Result (pass/fail) |
-|------|--------------------|
-| 1    |                    |
-| 2    |                    |
-| 3    |                    |
-| 4    |                    |
-| 5    |                    |
+| Test | Check                                  | Result |
+|------|----------------------------------------|--------|
+| 1    | Two peers with handshakes on `hq-gw`   | Pass   |
+| 2    | HTTP access from `host-east`           | Pass   |
+| 3    | Ping from `host-east` to `host-west`   | Pass   |
+| 4    | Traceroute through `172.31.0.1`        | Pass   |
+| 5    | Spoofed source is dropped              | Pass   |
+
+### Test 1 output
 
 ```text
-(command output)
+$ docker exec -it clab-wg-hub-spoke-hq-gw wg show
+interface: wg0
+  public key: 5g6hrW97W6hfdIjEcEyy4uG65IH2MNEQCJEgv4QCC00=
+  private key: (hidden)
+  listening port: 51820
+
+peer: 8cbW2qt5J3PhzRjOnxWMDxKd831eLJpzHFv8FvoQ2wA=
+  endpoint: 203.0.113.2:51820
+  allowed ips: 172.31.0.3/32, 10.30.0.0/24
+  latest handshake: 22 seconds ago
+  transfer: 180 B received, 92 B sent
+
+peer: KdGDqmqOuOMnqCuhppHa6YXpDeLVA7UcfPcs3MVkwnI=
+  endpoint: 198.51.100.2:51820
+  allowed ips: 172.31.0.2/32, 10.20.0.0/24
+  latest handshake: 22 seconds ago
+  transfer: 180 B received, 92 B sent
+```
+
+### Test 2 output
+
+```text
+$ docker exec -it clab-wg-hub-spoke-host-east curl -i -s http://10.10.0.100:8080/status.json
+HTTP/1.0 200 OK
+Server: SimpleHTTP/0.6 Python/3.14.10
+Date: Fri, 27 Nov 2026 07:00:23 GMT
+Content-type: application/json
+Content-Length: 40
+Last-Modified: Fri, 27 Nov 2026 06:57:04 GMT
+
+{"hub":"hq-server","vpn":"operational"}
+```
+
+### Test 3 output
+
+```text
+$ docker exec -it clab-wg-hub-spoke-host-east ping -c 4 10.30.0.10
+PING 10.30.0.10 (10.30.0.10): 56 data bytes
+64 bytes from 10.30.0.10: seq=0 ttl=61 time=0.329 ms
+64 bytes from 10.30.0.10: seq=1 ttl=61 time=0.343 ms
+64 bytes from 10.30.0.10: seq=2 ttl=61 time=0.311 ms
+64 bytes from 10.30.0.10: seq=3 ttl=61 time=0.320 ms
+
+--- 10.30.0.10 ping statistics ---
+4 packets transmitted, 4 packets received, 0% packet loss
+round-trip min/avg/max = 0.311/0.325/0.343 ms
+```
+
+### Test 4 output
+
+```text
+$ docker exec -it clab-wg-hub-spoke-host-west traceroute -n -w 1 10.10.0.100
+traceroute to 10.10.0.100 (10.10.0.100), 30 hops max, 46 byte packets
+ 1  10.30.0.1  0.009 ms  0.006 ms  0.027 ms
+ 2  172.31.0.1  0.130 ms  0.131 ms  0.184 ms
+ 3  10.10.0.100  0.165 ms  0.116 ms  0.042 ms
+```
+
+### Test 5 output
+
+```text
+$ docker exec -it clab-wg-hub-spoke-host-west sh -c "ip addr add 10.99.0.10/24 dev eth1 && ping -c 2 -W 1 -I 10.99.0.10 10.10.0.100"
+PING 10.10.0.100 (10.10.0.100) from 10.99.0.10: 56 data bytes
+
+--- 10.10.0.100 ping statistics ---
+2 packets transmitted, 0 packets received, 100% packet loss
 ```
 
 ## Design notes

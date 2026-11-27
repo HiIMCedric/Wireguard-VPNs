@@ -1,0 +1,7 @@
+# Never commit generated keys
+keys/*
+!keys/.gitkeep
+
+# Containerlab runtime files
+clab-*/
+*.clab.yml.bak
